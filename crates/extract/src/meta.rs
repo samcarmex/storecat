@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -271,10 +271,49 @@ fn audio_meta(path: &Path) -> Option<FileMeta> {
     Some(m)
 }
 
+// mp4 0.14 can repeatedly rewind to a zero-sized child atom, for example
+// when a QuickTime udta atom ends with a four-byte zero terminator.
+struct Mp4Input<R> {
+    inner: R,
+    last_seek: Option<u64>,
+}
+
+impl<R: Read> Read for Mp4Input<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for Mp4Input<R> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        match from {
+            SeekFrom::Start(pos)
+                if self.last_seek == Some(pos) && self.inner.stream_position()? > pos =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MP4 parser repeatedly seeks back to the same atom",
+                ));
+            }
+            _ => {}
+        }
+        let pos = self.inner.seek(from)?;
+        self.last_seek = Some(pos);
+        Ok(pos)
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        self.inner.stream_position()
+    }
+}
+
 fn mp4_meta(path: &Path) -> Option<FileMeta> {
     let f = File::open(path).ok()?;
     let size = f.metadata().ok()?.len();
-    let reader = BufReader::new(f);
+    let reader = Mp4Input {
+        inner: BufReader::new(f),
+        last_seek: None,
+    };
     let mp4 = mp4::Mp4Reader::read_header(reader, size).ok()?;
     let mut m = FileMeta::default();
     m.duration_ms = Some(mp4.duration().as_millis() as u64);
@@ -518,6 +557,39 @@ pub(crate) fn html_unescape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quicktime_user_data_terminator_falls_back() {
+        use mp4::WriteBox;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy.mov");
+        let mut movie_header = mp4::MoovBox::default().mvhd;
+        movie_header.timescale = 1000;
+        movie_header.duration = 1500;
+        let mut mvhd = Vec::new();
+        movie_header.write_box(&mut mvhd).unwrap();
+
+        let write_movie = |terminator: &[u8]| {
+            let udta_size = 20 + terminator.len() as u32;
+            let moov_size = 8 + mvhd.len() as u32 + udta_size;
+            let mut file = b"\0\0\0\x10ftypqt  \0\0\0\0".to_vec();
+            file.extend_from_slice(&moov_size.to_be_bytes());
+            file.extend_from_slice(b"moov");
+            file.extend_from_slice(&mvhd);
+            file.extend_from_slice(&udta_size.to_be_bytes());
+            file.extend_from_slice(b"udta\0\0\0\x0cWLOC\0\x82\0\x4e");
+            file.extend_from_slice(terminator);
+            // The buggy parser reads into the next atom to complete its header.
+            file.extend_from_slice(b"\0\0\0\x08free");
+            std::fs::write(&path, file).unwrap();
+        };
+        write_movie(&[0; 4]);
+        assert!(extract_meta(&path, "mov").is_none());
+
+        write_movie(&[]);
+        assert_eq!(extract_meta(&path, "mov").unwrap().duration_ms, Some(1500));
+    }
 
     #[test]
     fn xml_text_reads_simple_tags() {
