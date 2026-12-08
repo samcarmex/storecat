@@ -1,21 +1,24 @@
-import { mount } from "svelte";
+import { mount, tick } from "svelte";
 import "./app.css";
 import App from "./App.svelte";
 import { isPaletteWindow, isTauri, ops, showMainWindow } from "./lib/api";
 
 const app = mount(App, { target: document.getElementById("app")! });
 
-// The window starts hidden (see tauri.conf.json) so the user never sees an
-// unstyled frame. Reveal it once the first paint is queued.
+// Reveal the main window after pending DOM updates.
+// Do not depend on requestAnimationFrame, which may be
+// suspended while the window is hidden.
 if (isTauri()) {
-  requestAnimationFrame(async () => {
-    // The palette shows itself; the main window stays hidden when launched at login
-    // in tray mode (`--hidden`).
-    // The palette window stays hidden until the hotkey or tray shows it.
+  void (async () => {
+    await tick();
+
     if (!isPaletteWindow() && (await ops.shouldShowMain())) {
-      void showMainWindow();
+      await showMainWindow();
     }
+  })().catch((error) => {
+    console.error("Failed to show main window:", error);
   });
 }
 
 export default app;
+
