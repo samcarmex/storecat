@@ -4,7 +4,7 @@
 //! storecat volumes                     list detected and catalogued volumes
 //! storecat add <identity|path>         catalogue a detected volume (by identity) or a folder
 //! storecat scan <id|path> [--no-enrich] (re)scan a volume, then enrich it
-//! storecat enrich <id> [--hdd|--ssd]   hashes, metadata, thumbnails, text, archives
+//! storecat enrich <id> [--hdd|--ssd] [--full-paths]   hashes, metadata, thumbnails, text, archives
 //! storecat search <query...>           search; --limit N --sort relevance|modified|size
 //! storecat dupes [--all] [--verify]    duplicate groups across all drives
 //! storecat overlap [--folders N|--json] what drives share, and folders copied between them
@@ -244,16 +244,15 @@ fn cmd_scan(args: &[String]) -> anyhow::Result<()> {
         stats.skipped_symlinks
     );
     if !no_enrich {
-        run_enrich(&cat, volume.id, EnrichOptions::default())?;
+        run_enrich(&cat, volume.id, EnrichOptions::default(), false)?;
     }
     Ok(())
 }
 
 fn cmd_enrich(args: &[String]) -> anyhow::Result<()> {
-    let id: i64 = args
-        .first()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow!("usage: storecat enrich <id> [--hdd|--ssd] [--all-folders]"))?;
+    let id: i64 = args.first().and_then(|s| s.parse().ok()).ok_or_else(|| {
+        anyhow!("usage: storecat enrich <id> [--hdd|--ssd] [--all-folders] [--full-paths]")
+    })?;
     let disk = if args.iter().any(|a| a == "--hdd") {
         DiskMode::Spinning
     } else if args.iter().any(|a| a == "--ssd") {
@@ -267,10 +266,11 @@ fn cmd_enrich(args: &[String]) -> anyhow::Result<()> {
         ..Default::default()
     };
     let cat = open()?;
-    run_enrich(&cat, id, opts)
+    let full_paths = args.iter().any(|a| a == "--full-paths");
+    run_enrich(&cat, id, opts, full_paths)
 }
 
-fn run_enrich(cat: &Catalog, id: i64, opts: EnrichOptions) -> anyhow::Result<()> {
+fn run_enrich(cat: &Catalog, id: i64, opts: EnrichOptions, full_paths: bool) -> anyhow::Result<()> {
     let v = cat.volume(id)?;
     let pending = cat
         .enrich_coverage(id)
@@ -295,32 +295,7 @@ fn run_enrich(cat: &Catalog, id: i64, opts: EnrichOptions) -> anyhow::Result<()>
     let last_len = AtomicUsize::new(0);
     let progress = |p: EnrichProgress| {
         let mut out = std::io::stderr().lock();
-        match &p.phase {
-            EnrichPhase::Running => {
-                let line = format!(
-                    "\r  {} {:>8}/{:<8} {:>5} thumbs {:>5} texts {:>5} meta {:>6} hashed {:>5.0}s  {}",
-                    match p.pass {
-                        0 => "planning",
-                        1 => "quick   ",
-                        _ => "details ",
-                    },
-                    p.done,
-                    p.total,
-                    p.thumbs,
-                    p.texts,
-                    p.metas,
-                    p.hashed,
-                    p.elapsed_ms as f64 / 1000.0,
-                    truncate(&p.current, 36)
-                );
-                let pad = last_len.load(Ordering::Relaxed).saturating_sub(line.len());
-                let _ = write!(out, "{line}{}", " ".repeat(pad));
-                last_len.store(line.len(), Ordering::Relaxed);
-            }
-            _ => {
-                let _ = writeln!(out);
-            }
-        }
+        let _ = write_enrich_progress(&mut out, &p, full_paths, &last_len);
         let _ = out.flush();
     };
     let s = cat.enrich(id, &opts, &progress)?;
@@ -337,6 +312,46 @@ fn run_enrich(cat: &Catalog, id: i64, opts: EnrichOptions) -> anyhow::Result<()>
         s.errors
     );
     Ok(())
+}
+
+fn write_enrich_progress(
+    out: &mut impl Write,
+    p: &EnrichProgress,
+    full_paths: bool,
+    last_len: &AtomicUsize,
+) -> std::io::Result<()> {
+    if !matches!(p.phase, EnrichPhase::Running) {
+        return writeln!(out);
+    }
+
+    let path = if full_paths {
+        std::borrow::Cow::Borrowed(p.current.as_str())
+    } else {
+        std::borrow::Cow::Owned(truncate(&p.current, 36))
+    };
+    let line = format!(
+        "  {} {:>8}/{:<8} {:>5} thumbs {:>5} texts {:>5} meta {:>6} hashed {:>5.0}s  {}",
+        match p.pass {
+            0 => "planning",
+            1 => "quick   ",
+            _ => "details ",
+        },
+        p.done,
+        p.total,
+        p.thumbs,
+        p.texts,
+        p.metas,
+        p.hashed,
+        p.elapsed_ms as f64 / 1000.0,
+        path,
+    );
+    if full_paths {
+        writeln!(out, "{line}")
+    } else {
+        let len = line.len();
+        let pad = last_len.swap(len, Ordering::Relaxed).saturating_sub(len);
+        write!(out, "\r{line}{}", " ".repeat(pad))
+    }
 }
 
 fn cmd_search(args: &[String]) -> anyhow::Result<()> {
@@ -647,8 +662,9 @@ fn print_help() {
          volumes                  List catalogued and connected volumes\n  \
          add <identity|path>      Catalogue a connected volume or a folder\n  \
          scan <id|path>           Scan (or rescan) a volume, then enrich it (--no-enrich to skip)\n  \
-         enrich <id> [--hdd|--ssd] [--all-folders]\n                           \
+         enrich <id> [--hdd|--ssd] [--all-folders] [--full-paths]\n                           \
          Hashes, metadata, thumbnails, text and archive listings\n  \
+         --full-paths prints complete catalogue-relative paths, one progress update per line\n  \
          search <query> [-n N] [--sort relevance|modified|size]\n  \
          dupes [--all] [--verify] Duplicate groups (--all: app folders too)\n  \
          export <id> <dir>        Copy a volume's catalogue out\n  \
@@ -1061,4 +1077,54 @@ fn cmd_suggest(args: &[String]) -> anyhow::Result<()> {
         println!("    key: {}", s.key);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_enrichment_progress_truncates_paths() {
+        let mut progress = EnrichProgress::bare(1, EnrichPhase::Running);
+        progress.pass = 1;
+        let last_len = AtomicUsize::new(0);
+        for (path, suffix) in [
+            ("é".repeat(36), "é".repeat(36)),
+            ("é".repeat(37), format!("{}…", "é".repeat(35))),
+        ] {
+            let mut output = Vec::new();
+            progress.current = path;
+            write_enrich_progress(&mut output, &progress, false, &last_len).unwrap();
+            let output = std::str::from_utf8(&output).unwrap();
+            assert!(output.starts_with("\r  quick"));
+            assert!(output.trim_end().ends_with(&suffix));
+            assert!(!output.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn full_enrichment_progress_writes_complete_paths_on_separate_lines() {
+        let mut progress = EnrichProgress::bare(1, EnrichPhase::Running);
+        let last_len = AtomicUsize::new(0);
+        let mut output = Vec::new();
+        write_enrich_progress(&mut output, &progress, true, &last_len).unwrap();
+
+        let path = format!("{}photo été.jpg", "写真 collections/".repeat(15));
+        progress.current.clone_from(&path);
+        for pass in [1, 2] {
+            progress.pass = pass;
+            write_enrich_progress(&mut output, &progress, true, &last_len).unwrap();
+        }
+
+        let output = std::str::from_utf8(&output).unwrap();
+        assert!(!output.contains('\r'));
+        assert!(output.ends_with('\n'));
+        let lines = output.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("  planning"));
+        for (line, phase) in lines[1..].iter().zip(["  quick", "  details"]) {
+            assert!(line.starts_with(phase));
+            assert!(line.ends_with(&path));
+        }
+    }
 }
